@@ -108,7 +108,7 @@
 <div id="ui" hidden>
   <div id="status" class="pill" data-s="load"><i></i><span id="stTxt">Загрузка…</span><span class="nx" id="stNext"></span></div>
   <div id="rec" class="pill" hidden>REC <span id="recT">0:00</span></div>
-  <div id="help">Замри с рамкой или жми Пробел · мышью тоже можно тянуть рамку · 1–6 стиль · Z отмена · C очистить · R запись · O финал · U скрыть интерфейс · F полный экран</div>
+  <div id="help">Замри с рамкой или жми Пробел · мышью тоже можно тянуть рамку · 1–0 или [ ] стиль · Z отмена · C очистить · R запись · O финал · U скрыть интерфейс · F полный экран</div>
   <div id="bar">
     <div id="chips"></div>
     <div class="sep"></div>
@@ -208,13 +208,61 @@ function crop(r) {
   return x1 - x0 < 1 || y1 - y0 < 1 ? null : { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
 // «Окно»: то же место живого кадра, через CSS-фильтр
-function win(r, filter) {
-  const c = crop(r); if (!c) return;
+function win(r, filter) { winTo(r, r, filter); }
+// кусок кадра src → в прямоугольник dst (для поп-арта и глитча)
+function winTo(src, dst, filter) {
+  const c = crop(src); if (!c) return;
+  const kx = dst.w / src.w, ky = dst.h / src.h;
   ctx.save();
   if (filter && FILTER_OK) ctx.filter = filter;
-  ctx.drawImage(frame, c.x * DPR, c.y * DPR, c.w * DPR, c.h * DPR, c.x, c.y, c.w, c.h);
+  ctx.drawImage(frame, c.x * DPR, c.y * DPR, c.w * DPR, c.h * DPR,
+    dst.x + (c.x - src.x) * kx, dst.y + (c.y - src.y) * ky, c.w * kx, c.h * ky);
   ctx.restore();
 }
+// разъезд RGB-каналов: каждый канал отдельно, складываем через 'lighter'
+const work = document.createElement('canvas'), wctx = work.getContext('2d');
+function rgbSplit(r, amt) {
+  const c = crop(r); if (!c) return;
+  const pw = Math.ceil(c.w * DPR), ph = Math.ceil(c.h * DPR);
+  if (work.width < pw || work.height < ph) { work.width = Math.max(work.width, pw); work.height = Math.max(work.height, ph); }
+  ctx.save(); ctx.beginPath(); ctx.rect(r.x, r.y, r.w, r.h); ctx.clip();
+  ctx.fillStyle = '#000'; ctx.fillRect(c.x, c.y, c.w, c.h);
+  ctx.globalCompositeOperation = 'lighter';
+  for (const [col, dx] of [['#f00', -amt], ['#0f0', 0], ['#00f', amt]]) {
+    wctx.globalCompositeOperation = 'source-over';
+    if (FILTER_OK) wctx.filter = 'contrast(1.25) saturate(1.5)';
+    wctx.drawImage(frame, c.x * DPR, c.y * DPR, pw, ph, 0, 0, pw, ph);
+    wctx.filter = 'none';
+    wctx.globalCompositeOperation = 'multiply'; wctx.fillStyle = col; wctx.fillRect(0, 0, pw, ph);
+    ctx.drawImage(work, 0, 0, pw, ph, c.x + dx, c.y, c.w, c.h);
+  }
+  ctx.restore();
+}
+// сетка яркостей из уменьшенного кадра (для полутона и тепловизора), с авто-уровнями
+function sampleGrid(r, cell) {
+  if (!lowData) return null;
+  const lw = lowData.width, lh = lowData.height, d = lowData.data, L = [];
+  let mn = 1, mx = 0;
+  for (let cy = r.y + cell / 2; cy < r.y + r.h; cy += cell)
+    for (let cx = r.x + cell / 2; cx < r.x + r.w; cx += cell) {
+      const ix = clamp((cx * LS) | 0, 0, lw - 1), iy = clamp((cy * LS) | 0, 0, lh - 1), k = (iy * lw + ix) * 4;
+      const l = (0.299 * d[k] + 0.587 * d[k + 1] + 0.114 * d[k + 2]) / 255;
+      L.push(cx, cy, l); if (l < mn) mn = l; if (l > mx) mx = l;
+    }
+  return { L, mn, span: Math.max(0.12, mx - mn) };
+}
+const scan = document.createElement('canvas'); scan.width = 1; scan.height = 3;
+{ const s = scan.getContext('2d'); s.fillStyle = 'rgba(0,0,0,.55)'; s.fillRect(0, 0, 1, 1); }
+let scanPat = null;
+const THERMAL = (() => {
+  const st = [[0, [8, 0, 36]], [0.22, [80, 0, 140]], [0.42, [210, 20, 100]], [0.62, [255, 110, 0]], [0.82, [255, 215, 40]], [1, [255, 255, 235]]], out = [];
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255; let k = 0; while (k < st.length - 2 && t > st[k + 1][0]) k++;
+    const [t0, a] = st[k], [t1, b] = st[k + 1], u = (t - t0) / (t1 - t0);
+    out.push(`rgb(${a.map((v, j) => Math.round(v + (b[j] - v) * u)).join(',')})`);
+  }
+  return out;
+})();
 function pixelWin(r, blocks) {
   const c = crop(r); if (!c) return;
   const bs = r.w / blocks;
@@ -226,16 +274,8 @@ function pixelWin(r, blocks) {
 }
 function halftone(r, cell, ink, bg) {
   ctx.fillStyle = bg; ctx.fillRect(r.x, r.y, r.w, r.h);
-  if (!lowData) return;
-  const lw = lowData.width, lh = lowData.height, d = lowData.data, L = [];
-  let mn = 1, mx = 0;
-  for (let cy = r.y + cell / 2; cy < r.y + r.h; cy += cell)
-    for (let cx = r.x + cell / 2; cx < r.x + r.w; cx += cell) {
-      const ix = clamp((cx * LS) | 0, 0, lw - 1), iy = clamp((cy * LS) | 0, 0, lh - 1), k = (iy * lw + ix) * 4;
-      const l = (0.299 * d[k] + 0.587 * d[k + 1] + 0.114 * d[k + 2]) / 255;
-      L.push(cx, cy, l); if (l < mn) mn = l; if (l > mx) mx = l;
-    }
-  const span = Math.max(0.12, mx - mn); // авто-уровни: работает и в тёмной комнате
+  const g = sampleGrid(r, cell); if (!g) return;
+  const { L, mn, span } = g; // авто-уровни: работает и в тёмной комнате
   ctx.save(); ctx.beginPath(); ctx.rect(r.x, r.y, r.w, r.h); ctx.clip();
   ctx.fillStyle = ink; ctx.beginPath();
   for (let i = 0; i < L.length; i += 3) {
@@ -334,13 +374,133 @@ const STYLES = [
       ctx.fillStyle = '#e0558f'; ctx.font = `italic 600 ${fs}px Georgia, "Times New Roman", serif`; ctx.textAlign = 'left'; ctx.fillText(S.title, p.x, ty);
       ctx.fillStyle = '#9a8f94'; ctx.font = `500 ${fs * 0.75}px system-ui, sans-serif`; ctx.textAlign = 'right'; ctx.fillText(S.handle, p.x + p.w, ty);
   } },
-  { id: 'dots', name: 'Точки', sw: 'radial-gradient(circle,#1b1207 34%,#f7861d 36%)', draw(c, now) {
+  { id: 'dots', name: 'Точки', low: true, sw: 'radial-gradient(circle,#1b1207 34%,#f7861d 36%)', draw(c, now) {
       halftone(c, Math.max(6, Math.min(c.w, c.h) / 32), '#1b1207', '#f7861d');
       const fs = Math.max(10, Math.min(c.w, c.h) * 0.07);
       ctx.fillStyle = '#f7861d'; ctx.fillRect(c.x, c.y, c.w, fs * 1.7);
       ctx.fillStyle = '#1b1207'; ctx.font = `800 ${fs}px "Helvetica Neue", Arial, sans-serif`; setLS(`${fs * 0.08}px`);
       ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.fillText(S.title.toUpperCase(), c.x + fs * 0.6, c.y + fs * 0.9); setLS('0px');
       liveTag(c.x + c.w - 8, c.y + c.h - 8, c, now);
+  } },
+  { id: 'vhs', name: 'VHS', sw: 'linear-gradient(90deg,#ff2a2a 33%,#2aff6a 33% 66%,#2a5bff 66%)', draw(c, now) {
+      rgbSplit(c, Math.max(2, c.w * 0.012));
+      ctx.save(); ctx.beginPath(); ctx.rect(c.x, c.y, c.w, c.h); ctx.clip();
+      if (Math.random() < 0.18) for (let i = 0; i < 2; i++) { // глитч-полосы
+        const sh = c.h * (0.02 + Math.random() * 0.06), sy = c.y + Math.random() * (c.h - sh);
+        winTo({ x: c.x, y: sy, w: c.w, h: sh }, { x: c.x + (Math.random() - 0.5) * c.w * 0.12, y: sy, w: c.w, h: sh }, 'saturate(2) contrast(1.4)');
+      }
+      if (!scanPat) scanPat = ctx.createPattern(scan, 'repeat');
+      ctx.fillStyle = scanPat; ctx.globalAlpha *= 0.6; ctx.fillRect(c.x, c.y, c.w, c.h); ctx.globalAlpha /= 0.6;
+      const by = c.y + ((now / 9) % (c.h + 60)) - 30; // бегущая полоса трекинга
+      ctx.fillStyle = 'rgba(255,255,255,.09)'; ctx.fillRect(c.x, by, c.w, Math.max(8, c.h * 0.04));
+      ctx.restore();
+      grain(c, 0.2);
+      const fs = clamp(Math.min(c.w, c.h) * 0.065, 10, 24), t = ((now - c.born) / 1000) | 0;
+      ctx.save(); ctx.font = `700 ${fs}px Consolas, ui-monospace, monospace`; ctx.fillStyle = '#fff';
+      ctx.shadowColor = 'rgba(0,0,0,.8)'; ctx.shadowBlur = 4; ctx.textBaseline = 'top'; ctx.textAlign = 'left';
+      ctx.fillText('▶ PLAY', c.x + fs * 0.7, c.y + fs * 0.6);
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(`SP 0:${String((t / 60) | 0).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`, c.x + fs * 0.7, c.y + c.h - fs * 0.5);
+      ctx.restore();
+  } },
+  { id: 'xerox', name: 'Ксерокс', sw: 'linear-gradient(135deg,#efebe2 50%,#111 50%)', draw(c, now, rnd) {
+      ctx.fillStyle = '#efebe2'; ctx.fillRect(c.x, c.y, c.w, c.h);
+      const m = Math.min(c.w, c.h) * 0.07, p = { x: c.x + m, y: c.y + m, w: c.w - 2 * m, h: c.h - m * 3.4 };
+      ctx.save(); ctx.globalCompositeOperation = 'multiply'; win(p, 'grayscale(1) brightness(1.6) contrast(6)'); ctx.restore();
+      grain(c, 0.4);
+      let fs = m * 1.6; ctx.font = `900 ${fs}px "Arial Black", Impact, sans-serif`;
+      const txt = S.title.toUpperCase(), tw = ctx.measureText(txt).width;
+      if (tw > p.w * 0.7) { fs *= (p.w * 0.7) / tw; ctx.font = `900 ${fs}px "Arial Black", Impact, sans-serif`; }
+      ctx.fillStyle = '#111'; ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic'; ctx.fillText(txt, p.x, c.y + c.h - m * 0.75);
+      ctx.font = `600 ${m * 0.5}px Consolas, ui-monospace, monospace`; ctx.textAlign = 'right';
+      ctx.fillText(`№ ${String(c.seed % 1000).padStart(3, '0')}`, p.x + p.w, c.y + c.h - m * 0.8);
+      ctx.save(); ctx.translate(c.x + c.w / 2, c.y + m * 0.5); ctx.rotate((rnd() - 0.5) * 0.25); // скотч
+      ctx.fillStyle = 'rgba(255,243,205,.6)'; ctx.fillRect(-c.w * 0.14, -m * 0.45, c.w * 0.28, m * 0.9); ctx.restore();
+  } },
+  { id: 'neon', name: 'Неон', sw: 'linear-gradient(135deg,#ff2bd6,#00e5ff)', draw(c, now) {
+      ctx.fillStyle = '#07040f'; ctx.fillRect(c.x, c.y, c.w, c.h);
+      const m = Math.min(c.w, c.h) * 0.08, p = { x: c.x + m, y: c.y + m, w: c.w - 2 * m, h: c.h - m * 2.8 };
+      win(p, 'grayscale(1) brightness(1.5) contrast(1.6)');
+      const g = ctx.createLinearGradient(p.x, p.y, p.x + p.w, p.y + p.h);
+      g.addColorStop(0, '#ff2bd6'); g.addColorStop(1, '#00e5ff');
+      ctx.save(); ctx.fillStyle = g;
+      ctx.globalCompositeOperation = 'multiply'; ctx.fillRect(p.x, p.y, p.w, p.h);                        // светлое → неоновый цвет, тёмное → чёрное
+      ctx.globalCompositeOperation = 'screen'; ctx.globalAlpha *= 0.12; ctx.fillRect(p.x, p.y, p.w, p.h);  // лёгкое свечение
+      ctx.restore();
+      ctx.save(); ctx.shadowColor = '#ff2bd6'; ctx.shadowBlur = 18; ctx.strokeStyle = '#ff7ef0'; ctx.lineWidth = 2.5;
+      ctx.strokeRect(p.x - 5, p.y - 5, p.w + 10, p.h + 10); ctx.restore();
+      const flick = Math.random() < 0.04 ? 0.35 : 1, fs = m * 1.05;
+      ctx.save(); ctx.globalAlpha *= flick; ctx.font = `italic 800 ${fs}px "Segoe UI", system-ui, sans-serif`;
+      ctx.fillStyle = '#d4fdff'; ctx.shadowColor = '#00e5ff'; ctx.shadowBlur = 14; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(S.title, c.x + c.w / 2, c.y + c.h - m * 0.9); ctx.restore();
+  } },
+  { id: 'thermal', name: 'Термо', low: true, sw: 'linear-gradient(90deg,#50008c,#d21464,#ff6e00,#ffd728)', draw(c, now) {
+      ctx.fillStyle = THERMAL[0]; ctx.fillRect(c.x, c.y, c.w, c.h);
+      const cell = Math.max(5, Math.min(c.w, c.h) / 46), g = sampleGrid(c, cell);
+      if (g) {
+        ctx.save(); ctx.beginPath(); ctx.rect(c.x, c.y, c.w, c.h); ctx.clip();
+        for (let i = 0; i < g.L.length; i += 3) {
+          ctx.fillStyle = THERMAL[clamp(((g.L[i + 2] - g.mn) / g.span * 255) | 0, 0, 255)];
+          ctx.fillRect(g.L[i] - cell / 2, g.L[i + 1] - cell / 2, cell + 0.6, cell + 0.6);
+        }
+        ctx.restore();
+      }
+      const cx = c.x + c.w / 2, cy = c.y + c.h / 2, s = Math.min(c.w, c.h) * 0.06;
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.beginPath();
+      ctx.moveTo(cx - s, cy); ctx.lineTo(cx + s, cy); ctx.moveTo(cx, cy - s); ctx.lineTo(cx, cy + s); ctx.stroke();
+      const fs = clamp(Math.min(c.w, c.h) * 0.06, 10, 20);
+      ctx.font = `700 ${fs}px Consolas, ui-monospace, monospace`; ctx.fillStyle = '#fff'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+      ctx.fillText(`${(36.4 + Math.sin(now / 900) * 0.4).toFixed(1)}°C`, c.x + fs * 0.6, c.y + fs * 0.5);
+      const bw = fs * 0.5, bh = c.h * 0.5, bx = c.x + c.w - bw - fs * 0.6, by = c.y + (c.h - bh) / 2;
+      const gr = ctx.createLinearGradient(0, by + bh, 0, by);
+      THERMAL.forEach((col, i) => { if (i % 51 === 0 || i === 255) gr.addColorStop(i / 255, col); });
+      ctx.fillStyle = gr; ctx.fillRect(bx, by, bw, bh); ctx.strokeStyle = 'rgba(255,255,255,.7)'; ctx.lineWidth = 1; ctx.strokeRect(bx, by, bw, bh);
+  } },
+  { id: 'polaroid', name: 'Полароид', noBase: true, sw: 'linear-gradient(#c9a27a 70%,#fbfaf5 70%)', draw(c, now, rnd) {
+      const tilt = (rnd() - 0.5) * 0.14, cx = c.x + c.w / 2, cy = c.y + c.h / 2;
+      ctx.save(); ctx.translate(cx, cy); ctx.rotate(tilt); ctx.translate(-cx, -cy);
+      ctx.save(); ctx.shadowColor = 'rgba(0,0,0,.45)'; ctx.shadowBlur = 26; ctx.shadowOffsetY = 10;
+      ctx.fillStyle = '#fbfaf5'; ctx.fillRect(c.x, c.y, c.w, c.h); ctx.restore();
+      const m = Math.min(c.w, c.h) * 0.055, p = { x: c.x + m, y: c.y + m, w: c.w - 2 * m, h: c.h - m * 4.4 };
+      win(p, 'sepia(.22) saturate(1.15) contrast(.92) brightness(1.08)');
+      ctx.save(); ctx.globalCompositeOperation = 'soft-light'; ctx.globalAlpha *= 0.45; ctx.fillStyle = '#ffb36b'; ctx.fillRect(p.x, p.y, p.w, p.h); ctx.restore();
+      ctx.fillStyle = '#2c2c3a'; ctx.font = `${m * 1.8}px "Segoe Print", "Bradley Hand", "Comic Sans MS", cursive`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(S.title, cx, p.y + p.h + m * 2.1);
+      ctx.restore();
+  } },
+  { id: 'film', name: 'Плёнка', sw: 'repeating-linear-gradient(90deg,#0c0b0a 0 4px,#e9e3d3 4px 7px)', draw(c, now) {
+      ctx.fillStyle = '#0c0b0a'; ctx.fillRect(c.x, c.y, c.w, c.h);
+      const sh = c.h * 0.13, hw = sh * 0.34, hh = sh * 0.4;
+      ctx.fillStyle = '#e9e3d3';
+      for (let x = c.x + hw * 0.6; x + hw < c.x + c.w; x += hw * 1.9) {
+        rrect(x, c.y + sh * 0.1, hw, hh, 2); ctx.fill();
+        rrect(x, c.y + c.h - sh * 0.1 - hh, hw, hh, 2); ctx.fill();
+      }
+      const fs = Math.max(7, sh * 0.26);
+      ctx.fillStyle = '#e8a33a'; ctx.font = `700 ${fs}px Consolas, ui-monospace, monospace`; ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left'; ctx.fillText('VIBE 400', c.x + hw, c.y + sh * 0.76); ctx.fillText('12', c.x + hw, c.y + c.h - sh * 0.76);
+      ctx.textAlign = 'right'; ctx.fillText('▸ 12A', c.x + c.w - hw, c.y + sh * 0.76); ctx.fillText('13 ▸', c.x + c.w - hw, c.y + c.h - sh * 0.76);
+      const p = { x: c.x + sh * 0.3, y: c.y + sh, w: c.w - sh * 0.6, h: c.h - 2 * sh };
+      win(p, 'sepia(.3) saturate(1.35) contrast(1.1) brightness(1.02)');
+      ctx.save(); ctx.globalCompositeOperation = 'soft-light'; ctx.globalAlpha *= 0.35; ctx.fillStyle = '#ff9a3c'; ctx.fillRect(p.x, p.y, p.w, p.h); ctx.restore();
+      grain(p, 0.18);
+      const d = new Date(), ds = `'${String(d.getFullYear()).slice(2)} ${String(d.getMonth() + 1).padStart(2, '0')} ${String(d.getDate()).padStart(2, '0')}`;
+      const dfs = Math.max(9, p.h * 0.07);
+      ctx.save(); ctx.font = `700 ${dfs}px Consolas, ui-monospace, monospace`; ctx.fillStyle = '#ff8a1e'; ctx.shadowColor = '#ff6a00'; ctx.shadowBlur = 6;
+      ctx.textAlign = 'right'; ctx.textBaseline = 'bottom'; ctx.fillText(ds, p.x + p.w - dfs * 0.6, p.y + p.h - dfs * 0.4); ctx.restore();
+  } },
+  { id: 'pop', name: 'Поп-арт', sw: 'conic-gradient(#ffe600 0 25%,#3ad1ff 0 50%,#ff9ad5 0 75%,#ff7a00 0)', draw(c, now) {
+      ctx.fillStyle = '#111'; ctx.fillRect(c.x, c.y, c.w, c.h);
+      const g = Math.min(c.w, c.h) * 0.025, qw = (c.w - 3 * g) / 2, qh = (c.h - 3 * g) / 2;
+      const POP = [['#ffe600', '#e4007c'], ['#3ad1ff', '#1b1464'], ['#ff7a00', '#006b4f'], ['#ff9ad5', '#3a0ca3']];
+      POP.forEach(([light, dark], i) => {
+        const q = { x: c.x + g + (i % 2) * (qw + g), y: c.y + g + ((i / 2) | 0) * (qh + g), w: qw, h: qh };
+        winTo(c, q, 'grayscale(1) contrast(1.7) brightness(1.1)');
+        ctx.save();
+        ctx.globalCompositeOperation = 'multiply'; ctx.fillStyle = light; ctx.fillRect(q.x, q.y, q.w, q.h);
+        ctx.globalCompositeOperation = 'lighten'; ctx.fillStyle = dark; ctx.fillRect(q.x, q.y, q.w, q.h);
+        ctx.restore();
+      });
   } },
 ];
 
@@ -350,9 +510,12 @@ function drawCover(c, now) {
   ctx.save();
   ctx.globalAlpha = Math.min(1, age / 90);
   ctx.translate(cx, cy); ctx.scale(sc, sc); ctx.translate(-cx, -cy);
-  ctx.save(); ctx.shadowColor = 'rgba(0,0,0,.45)'; ctx.shadowBlur = 28; ctx.shadowOffsetY = 10;
-  ctx.fillStyle = '#000'; ctx.fillRect(c.x, c.y, c.w, c.h); ctx.restore();
-  STYLES[c.style].draw(c, now, rng(c.seed));
+  const st = STYLES[c.style];
+  if (!st.noBase) {
+    ctx.save(); ctx.shadowColor = 'rgba(0,0,0,.45)'; ctx.shadowBlur = 28; ctx.shadowOffsetY = 10;
+    ctx.fillStyle = '#000'; ctx.fillRect(c.x, c.y, c.w, c.h); ctx.restore();
+  }
+  st.draw(c, now, rng(c.seed));
   if (age < 220) { ctx.fillStyle = `rgba(255,255,255,${0.6 * (1 - age / 220)})`; ctx.fillRect(c.x, c.y, c.w, c.h); } // вспышка
   ctx.restore();
 }
@@ -473,7 +636,7 @@ function loop(now) {
   R.outro += (R.outroTarget - R.outro) * Math.min(1, dt * 3.5);
 
   fctx.setTransform(DPR, 0, 0, DPR, 0, 0); drawVideoLike(fctx, video);
-  if (has('dots')) { lctx.setTransform(LS, 0, 0, LS, 0, 0); drawVideoLike(lctx, video); lowData = lctx.getImageData(0, 0, low.width, low.height); }
+  if (R.covers.some((c) => STYLES[c.style].low)) { lctx.setTransform(LS, 0, 0, LS, 0, 0); drawVideoLike(lctx, video); lowData = lctx.getImageData(0, 0, low.width, low.height); }
 
   ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(frame, 0, 0); ctx.restore();
   for (const c of R.covers) drawCover(c, now);
@@ -517,8 +680,9 @@ async function loadModels() {
 const chipsEl = $('#chips');
 STYLES.forEach((s, i) => {
   const b = document.createElement('button');
-  b.className = 'chip'; b.title = `Следующая обложка: ${s.name} (${i + 1})`;
-  b.innerHTML = `<span class="sw" style="background:${s.sw}"></span>${s.name}<kbd>${i + 1}</kbd>`;
+  const key = i < 9 ? String(i + 1) : i === 9 ? '0' : '';
+  b.className = 'chip'; b.title = `Следующая обложка: ${s.name}${key ? ` (${key})` : ''}`;
+  b.innerHTML = `<span class="sw" style="background:${s.sw}"></span>${s.name}${key ? `<kbd>${key}</kbd>` : ''}`;
   b.onclick = () => { R.styleIdx = i; syncChips(); };
   chipsEl.appendChild(b);
 });
@@ -580,7 +744,11 @@ addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.repeat || e.ctrlKey || e.metaKey) return;
   const k = e.key.toLowerCase();
   if (k === ' ') { e.preventDefault(); stamp(R.rect || { x: W * 0.3, y: H * 0.25, w: W * 0.4, h: H * 0.5 }); }
-  else if (k >= '1' && k <= String(STYLES.length)) { R.styleIdx = +k - 1; syncChips(); }
+  else if (k.length === 1 && k >= '0' && k <= '9') { const i = k === '0' ? 9 : +k - 1; if (i < STYLES.length) { R.styleIdx = i; syncChips(); } }
+  else if (k === '[' || k === 'х' || k === ']' || k === 'ъ') {
+    R.styleIdx = (R.styleIdx + (k === '[' || k === 'х' ? -1 : 1) + STYLES.length) % STYLES.length; syncChips();
+    chipsEl.children[R.styleIdx].scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
   else if (k === 'a' || k === 'ф') actions.auto();
   else if (k === 'z' || k === 'я' || k === 'backspace') actions.undo();
   else if (k === 'c' || k === 'с') actions.clear();
